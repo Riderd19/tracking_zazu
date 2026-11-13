@@ -1,10 +1,11 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Button, Modal, QRCode, Spin, message } from 'antd'
 import {
   CheckCircleFilled,
   ClockCircleOutlined,
   CopyOutlined,
   CustomerServiceOutlined,
+  DownloadOutlined,
   KeyOutlined,
   LockFilled,
   QrcodeOutlined,
@@ -64,6 +65,7 @@ export default function SaldoPendiente({ pedido, identidad, onPedidoUpdate }) {
   const [open, setOpen] = useState(false)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
+  const qrContainerRef = useRef(null)
   // La clave de recojo de Shalom, pedida sola con el pago confirmado y la
   // ventana abierta: null mientras llega, y después la respuesta tal cual de
   // pedirClaveDeRecojo ({ ok, clave } o { ok: false, mensaje }).
@@ -157,6 +159,19 @@ export default function SaldoPendiente({ pedido, identidad, onPedidoUpdate }) {
     setOpen(true)
     setError('')
     if (!qrVigente && !pagado) generar()
+  }
+
+  function descargarQr() {
+    const canvas = qrContainerRef.current?.querySelector('canvas')
+    if (!canvas) {
+      message.error('No se pudo preparar el QR para descargar.')
+      return
+    }
+
+    const link = document.createElement('a')
+    link.href = canvas.toDataURL('image/png')
+    link.download = 'zazu-pago-qr.png'
+    link.click()
   }
 
   if (monto <= 0 && !pagado) return null
@@ -289,9 +304,14 @@ export default function SaldoPendiente({ pedido, identidad, onPedidoUpdate }) {
 
         {!loading && qrVigente && (
           <div className="flex flex-col items-center py-4 text-center">
-            <QRCode value={pago.qr_value} size={220} errorLevel="H" bordered={false} />
+            <div ref={qrContainerRef}>
+              <QRCode value={pago.qr_value} size={220} errorLevel="H" bordered={false} type="canvas" />
+            </div>
             <h3 className="mt-4 mb-1 text-lg font-bold">Escanea y paga a {pago.business_name ?? 'ZAZU'}</h3>
             <div className="text-2xl font-bold text-violet-700">{money(monto)}</div>
+            <Button icon={<DownloadOutlined />} onClick={descargarQr} className="mt-4 rounded-lg! font-semibold!">
+              Descargar QR
+            </Button>
             <div className="mt-3 rounded-full bg-violet-50 px-3 py-1.5 text-sm font-semibold text-violet-700">
               <ClockCircleOutlined /> Vence en {countdown(remaining)}
             </div>
