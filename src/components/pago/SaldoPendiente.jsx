@@ -17,6 +17,7 @@ import montosDelPedido from './montosDelPedido'
 import { useSoporteChat } from '../chat/soporteChatContext'
 
 const POLL_MS = 10000
+const POLL_CERRADO_MS = 30000
 
 const MENSAJE_SOLICITAR_CCI = 'Quiero solicitar el CCI para realizar mi pago pendiente'
 
@@ -87,11 +88,13 @@ export default function SaldoPendiente({ pedido, identidad, onPedidoUpdate }) {
   }, [open, qrVigente])
 
   // Ligo confirma el pago por webhook, no hay forma de que este tab se entere
-  // solo: mientras el modal esté abierto con un QR vigente, se vuelve a
-  // consultar el tracking cada 10s (mismo endpoint que ya usa App.jsx para el
-  // polling de "en ruta") para detectar el cambio de estado.
+  // solo: mientras haya un QR vigente se vuelve a consultar el tracking (mismo
+  // endpoint que ya usa App.jsx para el polling de "en ruta") para detectar el
+  // cambio de estado. Cada 10s con el modal abierto y cada 30s con el modal
+  // cerrado: el cliente suele cerrarlo para ir a su app del banco, y sin esto
+  // la tarjeta seguía en "Pagar" hasta que recargaba la página.
   useEffect(() => {
-    if (!open || !qrVigente || (!identidad?.codigo && !identidad?.token)) return undefined
+    if (!qrVigente || (!identidad?.codigo && !identidad?.token)) return undefined
 
     const polling = setInterval(async () => {
       let actualizado
@@ -102,7 +105,7 @@ export default function SaldoPendiente({ pedido, identidad, onPedidoUpdate }) {
         // Un fallo temporal de la consulta no debe tumbar un QR que sigue vigente.
         return
       }
-    }, POLL_MS)
+    }, open ? POLL_MS : POLL_CERRADO_MS)
 
     return () => clearInterval(polling)
   }, [open, qrVigente, identidad, onPedidoUpdate])
