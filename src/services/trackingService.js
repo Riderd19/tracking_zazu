@@ -94,6 +94,41 @@ export async function generarQrSaldo(identidad) {
   return body
 }
 
+// Paga el saldo con Culqi (tarjeta o Yape) — ver TrackingPublicController::culqi
+// en el backend. `datos`: { token_id, email, monto, device_id, authentication_3DS }.
+// Devuelve { status: 'paid' | 'review', message }. Si no se cobró lanza un Error
+// con el mensaje para el cliente y `code` (ya_pagado, monto_cambio, rechazado...).
+export async function pagarConCulqi(identidad, datos) {
+  let response
+  try {
+    response = await fetch(`${API_URL}/public/tracking/culqi`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ ...cuerpoDeIdentidad(identidad), ...datos }),
+    })
+  } catch {
+    const error = new Error(
+      'No pudimos confirmar tu pago. No vuelvas a pagar todavía: actualiza la página para ver si se registró o escríbenos por el chat de soporte.',
+    )
+    error.code = 'sin_respuesta'
+    throw error
+  }
+
+  const body = await response.json().catch(() => ({}))
+
+  if (!response.ok) {
+    const error = new Error(
+      response.status === 429
+        ? 'Hiciste muchos intentos de pago. Espera un momento o paga con QR.'
+        : (body.message ?? 'No se pudo procesar el pago. Inténtalo nuevamente.'),
+    )
+    error.code = body.code
+    throw error
+  }
+
+  return body
+}
+
 // El voucher de Shalom del pedido (ver TrackingPublicController::voucher).
 // Devuelve { url, nombre } — el frontend abre `url` en una pestaña nueva, no
 // hay que descargarlo acá: es el mismo PDF público que ya usa la plantilla

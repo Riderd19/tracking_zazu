@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
-import { Button, Modal, QRCode, Spin, message } from 'antd'
+import { Button, Input, Modal, QRCode, Spin, message } from 'antd'
 import {
   CheckCircleFilled,
   ClockCircleOutlined,
   CopyOutlined,
+  CreditCardOutlined,
   CustomerServiceOutlined,
   DownloadOutlined,
   KeyOutlined,
@@ -12,9 +13,10 @@ import {
   ReloadOutlined,
   WalletFilled,
 } from '@ant-design/icons'
-import { buscarPedidoDeIdentidad, generarQrSaldo } from '../../services/trackingService'
+import { buscarPedidoDeIdentidad, generarQrSaldo, pagarConCulqi } from '../../services/trackingService'
 import { pedirClaveUnaVez } from '../../services/claveRecojo'
 import montosDelPedido from './montosDelPedido'
+import { abrirCheckoutCulqi, autenticar3DS, prepararCulqi } from './culqiCheckout'
 import { useSoporteChat } from '../chat/soporteChatContext'
 
 const POLL_MS = 10000
@@ -23,6 +25,66 @@ const POLL_CERRADO_MS = 30000
 const MENSAJE_SOLICITAR_CCI = 'Quiero solicitar el CCI para realizar mi pago pendiente'
 
 const money = (value) => `S/ ${Number(value || 0).toFixed(2)}`
+
+// El correo con que pagó la última vez, para no pedírselo de nuevo.
+const EMAIL_GUARDADO = 'zazu-tracking-email-pago'
+
+function leerEmailGuardado() {
+  try {
+    return localStorage.getItem(EMAIL_GUARDADO) ?? ''
+  } catch {
+    return ''
+  }
+}
+
+function guardarEmail(email) {
+  try {
+    localStorage.setItem(EMAIL_GUARDADO, email)
+  } catch {
+    // Sin almacenamiento (modo privado): no pasa nada, se vuelve a pedir.
+  }
+}
+
+// Una opción de "Elige cómo pagar": tarjeta con radio, como un botón de radio.
+function OpcionDePago({ activa, onSelect, icono, titulo, etiqueta, detalle }) {
+  return (
+    <button
+      type="button"
+      role="radio"
+      aria-checked={activa}
+      onClick={onSelect}
+      className={`flex w-full cursor-pointer items-center gap-3 rounded-xl border-2 bg-white p-3 text-left transition-colors ${
+        activa ? 'border-[#560591] bg-violet-50!' : 'border-gray-200 hover:border-violet-300'
+      }`}
+    >
+      <span
+        className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full border-2 ${
+          activa ? 'border-[#560591]' : 'border-gray-300'
+        }`}
+      >
+        {activa && <span className="h-2.5 w-2.5 rounded-full bg-[#560591]" />}
+      </span>
+      <span
+        className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-xl ${
+          activa ? 'bg-white text-[#560591]' : 'bg-gray-100 text-gray-500'
+        }`}
+      >
+        {icono}
+      </span>
+      <span className="min-w-0">
+        <span className="flex flex-wrap items-center gap-2">
+          <span className="text-[15px] font-semibold text-gray-900">{titulo}</span>
+          {etiqueta && (
+            <span className="rounded-full bg-violet-100 px-2 py-0.5 text-[11px] font-semibold text-[#560591]">
+              {etiqueta}
+            </span>
+          )}
+        </span>
+        <span className="block text-[13px] leading-snug text-gray-600">{detalle}</span>
+      </span>
+    </button>
+  )
+}
 
 async function copiarCci(cci) {
   try {
@@ -70,8 +132,21 @@ export default function SaldoPendiente({ pedido, identidad, onPedidoUpdate }) {
   // ventana abierta: null mientras llega, y después la respuesta tal cual de
   // pedirClaveDeRecojo ({ ok, clave } o { ok: false, mensaje }).
   const [clave, setClave] = useState(null)
+  // Con qué paga: 'ligo' (QR) o 'culqi' (tarjeta o Yape). La ventana abierta
+  // muestra el QR o el pago con Culqi según esto.
+  const [metodo, setMetodo] = useState('ligo')
+  const [email, setEmail] = useState(leerEmailGuardado)
+  const [procesandoCulqi, setProcesandoCulqi] = useState(false)
+  const [errorCulqi, setErrorCulqi] = useState('')
 
   const pago = pedido.ligo_payment ?? {}
+  // Culqi solo viene si en Zazu hay un medio de Culqi activo (Medios de Pago).
+  const culqi = pedido.culqi_payment
+  const culqiDisponible = Boolean(culqi?.enabled && culqi.status === 'disponible' && culqi.public_key)
+  const ligoDisponible = pago.enabled !== false && pago.status !== 'no_disponible'
+  // Sin QR de Ligo pero con Culqi, Culqi es la única forma de pagar.
+  const metodoElegido = culqiDisponible && (metodo === 'culqi' || !ligoDisponible) ? 'culqi' : 'ligo'
+  const ofreceElegir = culqiDisponible && ligoDisponible
   const monto = Number(pago.amount ?? pedido.saldo_pendiente ?? 0)
   const cci = pago.cci
   const pagado = pago.status === 'pagado'
@@ -158,7 +233,112 @@ export default function SaldoPendiente({ pedido, identidad, onPedidoUpdate }) {
   function abrir() {
     setOpen(true)
     setError('')
-    if (!qrVigente && !pagado) generar()
+    setErrorCulqi('')
+    if (metodoElegido === 'ligo' && !qrVigente && !pagado) generar()
+  }
+
+  // Tras el pago con Culqi se vuelve a consultar el pedido: trae el pago y la
+  // clave liberada. Si esa consulta falla, se marca acá lo que ya sabemos.
+  async function alPagarConCulqi() {
+    try {
+      onPedidoUpdate?.(await buscarPedidoDeIdentidad(identidad))
+    } catch {
+      onPedidoUpdate?.({
+        ...pedido,
+        saldo_pendiente: 0,
+        por_pagar: 0,
+        ligo_payment: { ...pago, status: 'pagado', amount: 0, paid_with: 'culqi' },
+        culqi_payment: culqi ? { ...culqi, status: 'pagado' } : culqi,
+        clave_recojo: pedido.clave_recojo ? { estado: 'liberada' } : pedido.clave_recojo,
+      })
+    }
+  }
+
+  async function cobrarConCulqi(tokenId, deviceId, auth3ds) {
+    const resultado = await pagarConCulqi(identidad, {
+      token_id: tokenId,
+      email: email.trim(),
+      monto: culqi.amount,
+      device_id: deviceId,
+      authentication_3DS: auth3ds,
+    })
+
+    if (resultado.status === 'review' && !auth3ds) {
+      // La validación del banco abre su propia ventana: la nuestra se aparta
+      // mientras tanto para no taparla.
+      setOpen(false)
+      let parametros
+      try {
+        parametros = await autenticar3DS({ tokenId, monto: culqi.amount, email: email.trim() })
+      } finally {
+        setOpen(true)
+      }
+      return cobrarConCulqi(tokenId, deviceId, parametros)
+    }
+    if (resultado.status !== 'paid') {
+      throw new Error('Tu banco no pudo validar la compra. Intenta con otra tarjeta o paga con QR.')
+    }
+    return resultado
+  }
+
+  async function pagarConTarjeta(event) {
+    event.preventDefault()
+    if (!identidad?.codigo && !identidad?.token) {
+      setErrorCulqi('Vuelve a buscar tu pedido para poder pagar.')
+      return
+    }
+
+    const correo = email.trim()
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(correo)) {
+      setErrorCulqi('Escribe un correo válido.')
+      return
+    }
+
+    guardarEmail(correo)
+    setErrorCulqi('')
+    setProcesandoCulqi(true)
+
+    let deviceId = null
+    try {
+      deviceId = await prepararCulqi(culqi.public_key)
+    } catch (err) {
+      setErrorCulqi(err.message)
+      setProcesandoCulqi(false)
+      return
+    }
+
+    // El formulario de Culqi es su propia ventana: la nuestra se cierra para no
+    // taparlo ni quitarle el foco, y vuelve con el resultado.
+    setOpen(false)
+    abrirCheckoutCulqi({
+      publicKey: culqi.public_key,
+      monto: culqi.amount,
+      titulo: culqi.business_name ?? 'ZAZU',
+      email: correo,
+      yape: culqi.yape,
+      alObtenerToken: async (tokenId) => {
+        setOpen(true)
+        setProcesandoCulqi(true)
+        try {
+          await cobrarConCulqi(tokenId, deviceId)
+          await alPagarConCulqi()
+        } catch (err) {
+          setErrorCulqi(err.message)
+          // El saldo cambió o ya estaba pagado: se trae el pedido al día.
+          if (['ya_pagado', 'monto_cambio'].includes(err.code)) {
+            buscarPedidoDeIdentidad(identidad).then((p) => onPedidoUpdate?.(p)).catch(() => {})
+          }
+        } finally {
+          setProcesandoCulqi(false)
+        }
+      },
+      alFallar: (mensaje) => {
+        setErrorCulqi(mensaje)
+        setOpen(true)
+      },
+    })
+    // El formulario de Culqi ya está a la vista: si lo cierra, puede volver a intentar.
+    setProcesandoCulqi(false)
   }
 
   function descargarQr() {
@@ -186,6 +366,9 @@ export default function SaldoPendiente({ pedido, identidad, onPedidoUpdate }) {
   if (pagado) subtitulo = 'Tu pedido ya no tiene saldo pendiente'
   else if (errorLigo) subtitulo = 'Ligo no validó el pago; la clave sigue bloqueada'
   else if (pedido.es_shalom) subtitulo = 'Págalo para ver tu clave de recojo'
+  else if (culqiDisponible) subtitulo = 'Págalo ahora o al recibir tu pedido'
+
+  const pagadoConCulqi = pago.paid_with === 'culqi'
 
   return (
     <>
@@ -239,7 +422,30 @@ export default function SaldoPendiente({ pedido, identidad, onPedidoUpdate }) {
           </div>
         </div>
 
-        {!pagado && cci && (
+        {!pagado && !errorLigo && ofreceElegir && (
+          <div className="mt-4">
+            <p className="mb-2 text-sm font-semibold text-gray-900">Elige cómo pagar</p>
+            <div role="radiogroup" aria-label="Elige cómo pagar" className="flex flex-col gap-2">
+              <OpcionDePago
+                activa={metodoElegido === 'ligo'}
+                onSelect={() => setMetodo('ligo')}
+                icono={<QrcodeOutlined />}
+                titulo="Ligo Pay"
+                etiqueta="Más usado"
+                detalle="QR · Yape, Plin o app bancaria"
+              />
+              <OpcionDePago
+                activa={metodoElegido === 'culqi'}
+                onSelect={() => setMetodo('culqi')}
+                icono={<CreditCardOutlined />}
+                titulo="Culqi"
+                detalle="Tarjeta de crédito o débito"
+              />
+            </div>
+          </div>
+        )}
+
+        {!pagado && metodoElegido === 'ligo' && cci && (
           <div className="mt-3 flex items-center justify-between gap-3 rounded-xl border border-gray-200 bg-gray-50 p-3">
             <div className="min-w-0">
               <p className="mb-1 text-xs font-medium text-gray-600">CCI para transferencias</p>
@@ -255,7 +461,7 @@ export default function SaldoPendiente({ pedido, identidad, onPedidoUpdate }) {
           </div>
         )}
 
-        {!pagado && porPagar > 500 && (
+        {!pagado && metodoElegido === 'ligo' && porPagar > 500 && (
           <div role="note" className="mt-3 rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
             <p className="mb-0 font-medium">
               Por montos mayores a S/ 500, realiza el pago mediante transferencia al CCI de ZAZU.
@@ -276,8 +482,25 @@ export default function SaldoPendiente({ pedido, identidad, onPedidoUpdate }) {
         )}
 
         {pagado ? (
-          <p className="mt-3 mb-0 text-center text-xs text-gray-500">Método de pago: QR</p>
-        ) : errorLigo ? null : (
+          <p className="mt-3 mb-0 text-center text-xs text-gray-500">
+            Método de pago: {pagadoConCulqi ? 'Culqi (tarjeta o Yape)' : 'QR'}
+          </p>
+        ) : errorLigo ? null : metodoElegido === 'culqi' ? (
+          <>
+            <Button
+              type="primary"
+              block
+              icon={<CreditCardOutlined />}
+              onClick={abrir}
+              className="mt-4 h-12! rounded-xl! bg-[#560591]! text-base! font-semibold! hover:bg-violet-800!"
+            >
+              Pagar {money(culqi.amount)} con tarjeta
+            </Button>
+            <p className="mt-3 mb-0 flex items-center justify-center gap-1 text-[11px] text-gray-500">
+              <LockFilled /> Pago seguro procesado por Culqi
+            </p>
+          </>
+        ) : (
           <>
             <Button
               type="primary"
@@ -296,13 +519,59 @@ export default function SaldoPendiente({ pedido, identidad, onPedidoUpdate }) {
       </div>
 
       <Modal open={open} onCancel={() => setOpen(false)} footer={null} centered title="Pagar saldo pendiente">
-        {loading && (
+        {!pagado && metodoElegido === 'culqi' && culqiDisponible && (
+          <form onSubmit={pagarConTarjeta} className="flex flex-col gap-3 py-3">
+            <div className="rounded-xl bg-violet-50 p-4 text-center">
+              <p className="mb-0.5 text-sm text-gray-600">Pagas a {culqi.business_name ?? 'ZAZU'}</p>
+              <div className="text-3xl font-bold text-[#560591]">{money(culqi.amount)}</div>
+            </div>
+            <label htmlFor="culqi-email" className="text-sm font-semibold text-gray-900">
+              Tu correo (para la constancia de pago)
+            </label>
+            <Input
+              id="culqi-email"
+              type="email"
+              size="large"
+              autoComplete="email"
+              placeholder="tucorreo@ejemplo.com"
+              value={email}
+              disabled={procesandoCulqi}
+              onChange={(e) => {
+                setEmail(e.target.value)
+                setErrorCulqi('')
+              }}
+            />
+            {errorCulqi && (
+              <div role="alert" aria-live="polite" className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800">
+                {errorCulqi}
+              </div>
+            )}
+            <Button
+              type="primary"
+              htmlType="submit"
+              block
+              icon={<CreditCardOutlined />}
+              loading={procesandoCulqi}
+              className="h-12! rounded-xl! bg-[#560591]! text-base! font-semibold! hover:bg-violet-800!"
+            >
+              {procesandoCulqi ? 'Confirmando tu pago…' : `Pagar ${money(culqi.amount)}`}
+            </Button>
+            <p className="mb-0 text-center text-xs text-gray-500">
+              Tarjeta de crédito o débito{culqi.yape ? ' o Yape' : ''}. Tus datos de tarjeta no pasan por Zazu.
+            </p>
+            <p className="mb-0 flex items-center justify-center gap-1 text-[11px] text-gray-500">
+              <LockFilled /> Pago seguro procesado por Culqi
+            </p>
+          </form>
+        )}
+
+        {metodoElegido === 'ligo' && loading && (
           <div className="py-12 text-center">
             <Spin size="large" />
           </div>
         )}
 
-        {!loading && qrVigente && (
+        {metodoElegido === 'ligo' && !loading && qrVigente && !pagado && (
           <div className="flex flex-col items-center py-4 text-center">
             <div ref={qrContainerRef}>
               <QRCode value={pago.qr_value} size={220} errorLevel="H" bordered={false} type="canvas" />
@@ -319,7 +588,7 @@ export default function SaldoPendiente({ pedido, identidad, onPedidoUpdate }) {
           </div>
         )}
 
-        {!loading && !qrVigente && !pagado && (
+        {metodoElegido === 'ligo' && !loading && !qrVigente && !pagado && (
           <div className="py-5 text-center">
             {errorLigo ? (
               <div role="alert" aria-live="polite" className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-left text-sm text-rose-800">
@@ -338,7 +607,7 @@ export default function SaldoPendiente({ pedido, identidad, onPedidoUpdate }) {
           </div>
         )}
 
-        {!loading && pagado && (
+        {(metodoElegido === 'culqi' || !loading) && pagado && (
           <div className="py-10 text-center text-emerald-700">
             <CheckCircleFilled className="text-5xl" />
             <h3 className="mt-3 text-lg font-bold">Pago realizado</h3>
